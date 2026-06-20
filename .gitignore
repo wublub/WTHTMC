@@ -1,0 +1,13 @@
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+
+# Local evidence and calibration output
+*_triggered/
+*_test/
+calibration/
+
+# Local runtime config is stored under %APPDATA%\WTHTMC, not in the repo.
