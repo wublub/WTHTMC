@@ -9,6 +9,7 @@ internal sealed class ConfigStore : IDisposable
     private readonly string _directory;
     private readonly string _legacyConfigPath;
     public string ConfigPath { get; }
+    public string RuntimeStatePath { get; }
 
     public ConfigStore()
     {
@@ -17,6 +18,7 @@ internal sealed class ConfigStore : IDisposable
             appData,
             AppIdentity.Name);
         ConfigPath = Path.Combine(_directory, "config.json");
+        RuntimeStatePath = Path.Combine(_directory, "runtime_state.json");
         _legacyConfigPath = Path.Combine(appData, AppIdentity.LegacyName, "config.json");
     }
 
@@ -81,6 +83,9 @@ internal sealed class AppConfig
     public bool TrustedOnlyMode { get; set; } = true;
     public bool HideToTrayWhenMonitoring { get; set; } = true;
     public bool StartWithWindows { get; set; }
+    public bool UseMonitoringSchedule { get; set; }
+    public string ScheduleStartTime { get; set; } = "22:00";
+    public string ScheduleEndTime { get; set; } = "07:00";
     public int ScreenScalePercent { get; set; } = 50;
     public long ScreenJpegQuality { get; set; } = 45;
     public string? PasswordSaltBase64 { get; set; }

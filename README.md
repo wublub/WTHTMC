@@ -15,6 +15,8 @@ WTHTMC 是一个 Windows 本机键盘/鼠标监测取证工具。它适合在你
 - 停止监测、退出程序、修改密码、忽略设备、远程校准都需要密码。
 - 支持后台隐藏到托盘。
 - 支持开机启动；开机启动时自动隐藏到托盘。
+- 支持定时自动监测，可设置每天的开始和结束时间。
+- 监测期间如果被强制结束，下次启动会写入 `tamper.log`。
 - 支持全局快捷键：
   - `Ctrl+Alt+M`：开始/停止监测
   - `Ctrl+Alt+H`：呼出/隐藏窗口
@@ -29,12 +31,14 @@ WTHTMC 是一个 Windows 本机键盘/鼠标监测取证工具。它适合在你
 6. 点击 `开始监测`。
 7. 如果勾选了 `开始监测后自动后台隐藏`，窗口会隐藏到托盘。之后可用 `Ctrl+Alt+H` 呼出。
 8. 需要开机启动时，勾选 `开机启动并隐藏到托盘`。关闭开机启动需要密码。
+9. 需要按时间自动监测时，勾选 `自动监测`，设置开始和结束时间。时间范围可以跨午夜，例如 `22:00` 到 `07:00`。
 
 开始监测后：
 
 - 你的 UU 远程输入会被忽略。
 - 其他未忽略的键盘/鼠标输入会立即触发抓拍。
 - 如果对方连续操作，5 秒内只记录事件，不重复抓拍；超过 5 秒后再次操作会再次抓拍。
+- 如果启用了定时自动监测，时间范围内会自动开始监测，离开时间范围会自动停止监测。
 
 ## 数据保存位置
 
@@ -44,7 +48,7 @@ WTHTMC 是一个 Windows 本机键盘/鼠标监测取证工具。它适合在你
 %APPDATA%\WTHTMC\config.json
 ```
 
-配置文件包含证据保存目录、设备过滤规则、摄像头名称、截图质量、后台隐藏设置和密码哈希。程序不保存明文密码。
+配置文件包含证据保存目录、设备过滤规则、摄像头名称、截图质量、后台隐藏设置、开机启动设置、自动监测时间范围和密码哈希。程序不保存明文密码。
 
 截图、摄像头照片和日志保存到界面里设置的“证据保存目录”。新配置默认使用：
 
@@ -65,7 +69,10 @@ WTHTMC 是一个 Windows 本机键盘/鼠标监测取证工具。它适合在你
 *_camera.jpg
 event.log
 capture.log
+tamper.log
 ```
+
+`tamper.log` 只在检测到上次监测期间可能被强制结束时写入。
 
 远程校准报告保存在：
 
@@ -111,6 +118,65 @@ dotnet publish WTHTMC\WTHTMC.csproj `
 ```text
 dist\WTHTMC-onefile\WTHTMC.exe
 ```
+
+## macOS 版本
+
+当前 Windows 版基于 WinForms、Windows Raw Input、DirectShow、注册表登录启动和 `user32.dll` 全局热键，不能在 Windows 上直接交叉编译成苹果电脑可运行的 `.app`。
+
+仓库已提供独立的 macOS 原生版本源码：
+
+```text
+macos/WTHTMCMac
+```
+
+需要在 Mac 上安装 Xcode 或 Command Line Tools 后构建：
+
+```bash
+cd macos/WTHTMCMac
+chmod +x scripts/build_app.sh
+./scripts/build_app.sh
+open dist/WTHTMC.app
+```
+
+如果要生成苹果电脑可用的单文件分发包：
+
+```bash
+cd macos/WTHTMCMac
+chmod +x scripts/build_app.sh scripts/build_dmg.sh
+./scripts/build_dmg.sh
+```
+
+生成文件：
+
+```text
+macos/WTHTMCMac/dist/WTHTMC-mac.dmg
+```
+
+安装方式：把 `WTHTMC-mac.dmg` 发给 Mac 用户，双击打开后将 `WTHTMC.app` 拖到“应用程序”。
+
+如果要生成可双击安装的 Mac 安装包：
+
+```bash
+cd macos/WTHTMCMac
+chmod +x scripts/build_app.sh scripts/build_pkg.sh
+./scripts/build_pkg.sh
+```
+
+生成文件：
+
+```text
+macos/WTHTMCMac/dist/WTHTMC-mac.pkg
+```
+
+安装方式：把 `WTHTMC-mac.pkg` 发给 Mac 用户，双击后按系统安装器提示安装，会把 `WTHTMC.app` 安装到 `/Applications`。
+
+macOS 版使用 Swift + AppKit，实现全局键鼠监听、触发截图、摄像头抓拍、菜单栏隐藏、定时监测、登录启动和异常退出记录。由于 macOS 不暴露 Windows Raw Input 那种物理设备名，macOS 版的远程校准按事件来源信息忽略，精度和 Windows 版不完全相同。
+
+首次运行 macOS 版时，需要在系统设置里授权：
+
+- 隐私与安全性 -> 辅助功能：允许 WTHTMC 监听键鼠输入。
+- 隐私与安全性 -> 屏幕录制：允许 WTHTMC 保存屏幕截图。
+- 隐私与安全性 -> 摄像头：允许 WTHTMC 保存摄像头照片。
 
 ## 摄像头与 FFmpeg
 

@@ -24,9 +24,14 @@ internal sealed class MainForm : Form
     private readonly TextBox _evidenceBox = new();
     private readonly CheckBox _hideToTrayBox = new();
     private readonly CheckBox _startupBox = new();
+    private readonly CheckBox _scheduleBox = new();
+    private readonly DateTimePicker _scheduleStartPicker = new();
+    private readonly DateTimePicker _scheduleEndPicker = new();
     private readonly Button _startButton;
     private readonly Button _stopButton;
     private readonly Button _hideButton;
+    private readonly System.Windows.Forms.Timer _automationTimer = new();
+    private readonly RuntimeStateStore _runtimeStateStore;
 
     private readonly bool _launchedFromStartup;
     private HashSet<string>? _remoteCalibrationKeys;
@@ -35,6 +40,7 @@ internal sealed class MainForm : Form
     private bool _monitoring;
     private bool _allowClose;
     private bool _loadingConfigToUi;
+    private DateTimeOffset _lastScheduleStartAttempt = DateTimeOffset.MinValue;
     private bool _toggleMonitoringHotKeyRegistered;
     private bool _toggleVisibilityHotKeyRegistered;
 
@@ -46,11 +52,12 @@ internal sealed class MainForm : Form
         _rawInputMonitor = new RawInputMonitor();
         _captureService = new CaptureService(_config);
         _notifyIcon = CreateNotifyIcon();
+        _runtimeStateStore = new RuntimeStateStore(_configStore.RuntimeStatePath);
 
         Text = $"{AppIdentity.Name} 本机键鼠监测";
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(980, 720);
-        ClientSize = new Size(1040, 770);
+        MinimumSize = new Size(980, 790);
+        ClientSize = new Size(1040, 830);
         BackColor = Theme.Background;
         ForeColor = Theme.Text;
         Font = Theme.UiFont;
@@ -63,6 +70,8 @@ internal sealed class MainForm : Form
         WireEvents();
         LoadConfigToUi();
         UpdateState(false, "未监测", "请先做一次远程校准；之后只忽略你的 UU 远程输入，其他设备全部触发。");
+        CheckUnexpectedExit();
+        ApplyScheduleAutomation();
     }
 
     protected override void OnShown(EventArgs e)
@@ -102,6 +111,11 @@ internal sealed class MainForm : Form
             }
         }
 
+        if (!e.Cancel && (_monitoring || _captureService.IsCapturing))
+        {
+            _runtimeStateStore.MarkMonitoringStopped("exit");
+        }
+
         base.OnFormClosing(e);
     }
 
@@ -130,6 +144,7 @@ internal sealed class MainForm : Form
         if (disposing)
         {
             _configStore.Save(_config);
+            _automationTimer.Dispose();
             _captureService.Dispose();
             _rawInputMonitor.Dispose();
             _notifyIcon.Dispose();
@@ -207,7 +222,7 @@ internal sealed class MainForm : Form
 
     private void BuildSettingsCard()
     {
-        var card = Theme.CreateCard(28, 292, 984, 178);
+        var card = Theme.CreateCard(28, 292, 984, 238);
         Controls.Add(card);
 
         var title = SectionLabel("抓拍与密码", 22, 16);
@@ -239,6 +254,27 @@ internal sealed class MainForm : Form
         testButton.Location = new Point(882, 76);
         testButton.Click += async (_, _) => await TestCaptureAsync();
 
+        var scheduleLabel = SmallMuted("自动监测", 24, 148, 90);
+
+        _scheduleBox.Location = new Point(100, 146);
+        _scheduleBox.Size = new Size(70, 24);
+        _scheduleBox.Text = "启用";
+        _scheduleBox.ForeColor = Theme.SubtleText;
+        _scheduleBox.BackColor = Theme.Surface;
+        _scheduleBox.CheckedChanged += (_, _) => ChangeScheduleEnabledFromUi();
+
+        var startLabel = SmallMuted("开始", 190, 148, 42);
+        _scheduleStartPicker.Location = new Point(232, 144);
+        _scheduleStartPicker.Size = new Size(92, 30);
+        ConfigureTimePicker(_scheduleStartPicker);
+        _scheduleStartPicker.ValueChanged += (_, _) => SaveScheduleFromUi();
+
+        var endLabel = SmallMuted("结束", 344, 148, 42);
+        _scheduleEndPicker.Location = new Point(386, 144);
+        _scheduleEndPicker.Size = new Size(92, 30);
+        ConfigureTimePicker(_scheduleEndPicker);
+        _scheduleEndPicker.ValueChanged += (_, _) => SaveScheduleFromUi();
+
         _hideToTrayBox.Location = new Point(646, 122);
         _hideToTrayBox.Size = new Size(210, 24);
         _hideToTrayBox.Text = "开始监测后自动后台隐藏";
@@ -259,21 +295,22 @@ internal sealed class MainForm : Form
         _startupBox.BackColor = Theme.Surface;
         _startupBox.CheckedChanged += (_, _) => ChangeStartupSettingFromUi();
 
-        _hotKeyLabel.Location = new Point(24, 146);
-        _hotKeyLabel.Size = new Size(600, 24);
+        _hotKeyLabel.Location = new Point(24, 204);
+        _hotKeyLabel.Size = new Size(920, 24);
         _hotKeyLabel.ForeColor = Theme.SubtleText;
         _hotKeyLabel.Text = HotKeyHelpText();
 
         card.Controls.AddRange(new Control[]
         {
             title, folderLabel, _evidenceBox, browseButton, openButton, _folderLabel,
-            passwordButton, testButton, _hideToTrayBox, _startupBox, _hotKeyLabel
+            passwordButton, testButton, scheduleLabel, _scheduleBox, startLabel, _scheduleStartPicker,
+            endLabel, _scheduleEndPicker, _hideToTrayBox, _startupBox, _hotKeyLabel
         });
     }
 
     private void BuildDeviceCard()
     {
-        var card = Theme.CreateCard(28, 490, 984, 244);
+        var card = Theme.CreateCard(28, 550, 984, 244);
         Controls.Add(card);
 
         var title = SectionLabel("设备过滤", 22, 14);
@@ -391,6 +428,9 @@ internal sealed class MainForm : Form
                 SaveConfigFromUi();
             }
         };
+        _automationTimer.Interval = 30_000;
+        _automationTimer.Tick += (_, _) => RunAutomationTick();
+        _automationTimer.Start();
     }
 
     private NotifyIcon CreateNotifyIcon()
@@ -421,30 +461,38 @@ internal sealed class MainForm : Form
         return icon;
     }
 
-    private void StartMonitoring()
+    private bool StartMonitoring(string reason = "manual")
     {
+        if (_monitoring)
+        {
+            return true;
+        }
+
         SaveConfigFromUi();
         Directory.CreateDirectory(_config.EvidenceRoot);
         if (_config.RemoteWhitelistMode && _config.IgnoredDeviceKeys.Count == 0)
         {
             UpdateState(false, "未监测", "还没有识别你的 UU 远程输入。请先点“远程校准”，用 UU 远程鼠标和键盘测试一遍。");
-            return;
+            return false;
         }
 
         if (!_config.RemoteWhitelistMode && _config.TrustedOnlyMode && _config.AllowedDeviceKeys.Count == 0)
         {
             UpdateState(false, "未监测", "还没有信任的本机键鼠。请先点“本机校准”。");
-            return;
+            return false;
         }
 
         _monitoring = true;
         _startButton.Enabled = false;
         _stopButton.Enabled = true;
+        _runtimeStateStore.MarkMonitoringStarted(reason);
         UpdateState(true, "监测中", "你的 UU 远程输入会被忽略；其他键鼠操作会立即抓拍，连续操作最多每 5 秒保存一次。");
         if (_config.HideToTrayWhenMonitoring)
         {
             HideToTray();
         }
+
+        return true;
     }
 
     private void StopMonitoringWithPassword()
@@ -464,7 +512,23 @@ internal sealed class MainForm : Form
         _captureService.Stop();
         _startButton.Enabled = true;
         _stopButton.Enabled = false;
+        _runtimeStateStore.MarkMonitoringStopped("manual");
         UpdateState(false, "未监测", "监测已停止。");
+    }
+
+    private void StopMonitoringAutomatically(string reason, string detail)
+    {
+        if (!_monitoring && !_captureService.IsCapturing)
+        {
+            return;
+        }
+
+        _monitoring = false;
+        _captureService.Stop();
+        _startButton.Enabled = true;
+        _stopButton.Enabled = false;
+        _runtimeStateStore.MarkMonitoringStopped(reason);
+        UpdateState(false, "未监测", detail);
     }
 
     private void HandleRawInput(RawInputDeviceEventArgs raw)
@@ -585,6 +649,7 @@ internal sealed class MainForm : Form
             _monitoring = false;
             _startButton.Enabled = true;
             _stopButton.Enabled = false;
+            _runtimeStateStore.MarkMonitoringStopped("ignored-trigger-device");
             UpdateState(false, "未监测", "已忽略触发设备，并停止当前抓拍。");
         }
 
@@ -867,6 +932,9 @@ internal sealed class MainForm : Form
             _ffmpegBox.Text = _config.FfmpegPath ?? "";
             _hideToTrayBox.Checked = _config.HideToTrayWhenMonitoring;
             _startupBox.Checked = _config.StartWithWindows || StartupManager.IsEnabled();
+            _scheduleBox.Checked = _config.UseMonitoringSchedule;
+            _scheduleStartPicker.Value = DateTime.Today.Add(ParseScheduleTime(_config.ScheduleStartTime, new TimeOnly(22, 0)).ToTimeSpan());
+            _scheduleEndPicker.Value = DateTime.Today.Add(ParseScheduleTime(_config.ScheduleEndTime, new TimeOnly(7, 0)).ToTimeSpan());
             _config.StartWithWindows = _startupBox.Checked;
         }
         finally
@@ -894,7 +962,134 @@ internal sealed class MainForm : Form
         _config.CaptureIntervalSeconds = 5;
         _config.HideToTrayWhenMonitoring = _hideToTrayBox.Checked;
         _config.StartWithWindows = _startupBox.Checked;
+        _config.UseMonitoringSchedule = _scheduleBox.Checked;
+        _config.ScheduleStartTime = TimeOnly.FromDateTime(_scheduleStartPicker.Value).ToString("HH:mm");
+        _config.ScheduleEndTime = TimeOnly.FromDateTime(_scheduleEndPicker.Value).ToString("HH:mm");
         _configStore.Save(_config);
+    }
+
+    private void SaveScheduleFromUi()
+    {
+        if (_loadingConfigToUi)
+        {
+            return;
+        }
+
+        SaveConfigFromUi();
+        ApplyScheduleAutomation();
+    }
+
+    private void ChangeScheduleEnabledFromUi()
+    {
+        if (_loadingConfigToUi)
+        {
+            return;
+        }
+
+        var enable = _scheduleBox.Checked;
+        if (!enable && !PasswordDialog.Confirm(this, _config, "关闭定时自动监测需要密码"))
+        {
+            SetScheduleBoxChecked(true);
+            return;
+        }
+
+        SaveConfigFromUi();
+        _detailLabel.Text = enable
+            ? "已开启定时自动监测。到达时间范围会自动开始，离开时间范围会自动停止。"
+            : "已关闭定时自动监测。";
+        ApplyScheduleAutomation();
+    }
+
+    private void SetScheduleBoxChecked(bool value)
+    {
+        _loadingConfigToUi = true;
+        try
+        {
+            _scheduleBox.Checked = value;
+        }
+        finally
+        {
+            _loadingConfigToUi = false;
+        }
+    }
+
+    private void RunAutomationTick()
+    {
+        if (_monitoring)
+        {
+            _runtimeStateStore.MarkHeartbeat();
+        }
+
+        ApplyScheduleAutomation();
+    }
+
+    private void ApplyScheduleAutomation()
+    {
+        if (!_config.UseMonitoringSchedule)
+        {
+            return;
+        }
+
+        var now = DateTimeOffset.Now;
+        var withinRange = IsWithinSchedule(TimeOnly.FromDateTime(now.DateTime));
+        if (withinRange)
+        {
+            if (_monitoring)
+            {
+                return;
+            }
+
+            if (now - _lastScheduleStartAttempt < TimeSpan.FromMinutes(1))
+            {
+                return;
+            }
+
+            _lastScheduleStartAttempt = now;
+            StartMonitoring("schedule");
+            return;
+        }
+
+        StopMonitoringAutomatically("schedule", "已离开定时自动监测时间范围，监测已自动关闭。");
+    }
+
+    private bool IsWithinSchedule(TimeOnly now)
+    {
+        var start = ParseScheduleTime(_config.ScheduleStartTime, new TimeOnly(22, 0));
+        var end = ParseScheduleTime(_config.ScheduleEndTime, new TimeOnly(7, 0));
+        if (start == end)
+        {
+            return true;
+        }
+
+        return start < end
+            ? now >= start && now < end
+            : now >= start || now < end;
+    }
+
+    private void CheckUnexpectedExit()
+    {
+        var state = _runtimeStateStore.Load();
+        if (!state.MonitoringActive)
+        {
+            return;
+        }
+
+        var message =
+            $"检测到上次监测可能被强制结束。LastStartedAt={state.LastStartedAt:yyyy-MM-dd HH:mm:ss zzz}; LastHeartbeatAt={state.LastHeartbeatAt:yyyy-MM-dd HH:mm:ss zzz}";
+        try
+        {
+            Directory.CreateDirectory(_config.EvidenceRoot);
+            File.AppendAllText(
+                Path.Combine(_config.EvidenceRoot, "tamper.log"),
+                $"{DateTimeOffset.Now:yyyy-MM-dd HH:mm:ss zzz}\t{message}{Environment.NewLine}");
+            _detailLabel.Text = "检测到上次监测可能被强制结束，已记录到 tamper.log。";
+        }
+        catch (Exception ex)
+        {
+            _detailLabel.Text = $"检测到上次监测可能被强制结束，但写入 tamper.log 失败：{ex.Message}";
+        }
+
+        _runtimeStateStore.MarkUnexpectedExitHandled();
     }
 
     private void ChangeStartupSettingFromUi()
@@ -1040,6 +1235,20 @@ internal sealed class MainForm : Form
         var monitoringStatus = _toggleMonitoringHotKeyRegistered ? "可用" : "注册失败，可能被占用";
         var visibilityStatus = _toggleVisibilityHotKeyRegistered ? "可用" : "注册失败，可能被占用";
         return $"快捷键：{GlobalHotKey.ToggleMonitoringText} 开始/停止监测（{monitoringStatus}）；{GlobalHotKey.ToggleVisibilityText} 呼出/隐藏（{visibilityStatus}）。";
+    }
+
+    private static void ConfigureTimePicker(DateTimePicker picker)
+    {
+        picker.Format = DateTimePickerFormat.Custom;
+        picker.CustomFormat = "HH:mm";
+        picker.ShowUpDown = true;
+        picker.CalendarForeColor = Theme.Text;
+        picker.CalendarMonthBackground = Theme.Surface;
+    }
+
+    private static TimeOnly ParseScheduleTime(string? value, TimeOnly fallback)
+    {
+        return TimeOnly.TryParse(value, out var parsed) ? parsed : fallback;
     }
 
     private static Label SectionLabel(string text, int x, int y)

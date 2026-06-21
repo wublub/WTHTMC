@@ -1,9 +1,11 @@
 bin/
 obj/
 dist/
+.build/
 .vs/
 *.user
 *.suo
+*.dmg
 
 # Local evidence and calibration output
 *_triggered/
